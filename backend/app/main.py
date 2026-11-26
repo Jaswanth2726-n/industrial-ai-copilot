@@ -1,8 +1,11 @@
 ﻿
 import json
 import logging
+import sys
+import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from pathlib import Path
 from threading import Lock
 
 import paho.mqtt.client as mqtt
@@ -11,6 +14,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
 from app.simulator.motor_simulator import MotorSimulator
+
+
+# Locate the ML engine directory and import its prediction function.
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+ML_ENGINE_PATH = PROJECT_ROOT / "ml-engine"
+sys.path.insert(0, str(ML_ENGINE_PATH))
+
 from predict import predict_anomaly
 
 
@@ -21,24 +31,35 @@ MQTT_BROKER = "test.mosquitto.org"
 MQTT_PORT = 1883
 MQTT_TOPIC = "industrial-ai-copilot/demo-esp32-7f3a/motor/sensors"
 
+# ESP32 readings are considered fresh for 10 seconds.
+MQTT_READING_TIMEOUT_SECONDS = 10.0
+
 simulator = MotorSimulator()
 
 latest_esp32_reading = None
+latest_esp32_received_at = None
 reading_lock = Lock()
 
 
 def on_connect(client, userdata, flags, reason_code, properties):
     if reason_code.is_failure:
+        userdata.state.mqtt_connected = False
         logger.error("MQTT connection failed: %s", reason_code)
         return
 
+    userdata.state.mqtt_connected = True
     logger.info("Connected to MQTT broker")
     client.subscribe(MQTT_TOPIC, qos=1)
     logger.info("Subscribed to topic: %s", MQTT_TOPIC)
 
 
+def on_disconnect(client, userdata, disconnect_flags, reason_code, properties):
+    userdata.state.mqtt_connected = False
+    logger.warning("Disconnected from MQTT broker: %s", reason_code)
+
+
 def on_message(client, userdata, message):
-    global latest_esp32_reading
+    global latest_esp32_reading, latest_esp32_received_at
 
     try:
         payload = json.loads(message.payload.decode("utf-8"))
@@ -59,6 +80,7 @@ def on_message(client, userdata, message):
 
         with reading_lock:
             latest_esp32_reading = reading
+            latest_esp32_received_at = time.monotonic()
 
         logger.info("ESP32 sensor reading received: %s", reading)
 
@@ -68,12 +90,16 @@ def on_message(client, userdata, message):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    app.state.mqtt_connected = False
+
     client = mqtt.Client(
         callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
         client_id="industrial-ai-copilot-backend",
     )
 
+    client.user_data_set(app)
     client.on_connect = on_connect
+    client.on_disconnect = on_disconnect
     client.on_message = on_message
 
     app.state.mqtt_client = client
@@ -101,7 +127,10 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://localhost:5174"],
+    allow_origins=[
+        "http://localhost:5173",
+        "http://localhost:5174",
+    ],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -114,7 +143,12 @@ class ModeRequest(BaseModel):
 
 def get_latest_reading():
     with reading_lock:
-        if latest_esp32_reading is not None:
+        if (
+            latest_esp32_reading is not None
+            and latest_esp32_received_at is not None
+            and time.monotonic() - latest_esp32_received_at
+            <= MQTT_READING_TIMEOUT_SECONDS
+        ):
             return dict(latest_esp32_reading)
 
     reading = simulator.generate_reading()
@@ -128,7 +162,7 @@ def root():
         "message": "Industrial AI Copilot API is running",
         "synthetic_data": True,
         "ml_enabled": True,
-        "mqtt_enabled": True,
+        "mqtt_connected": app.state.mqtt_connected,
     }
 
 

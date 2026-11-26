@@ -1,4 +1,5 @@
-﻿import axios from 'axios'
+﻿
+import axios from 'axios'
 
 const api = axios.create({
   baseURL: 'http://127.0.0.1:8000',
@@ -13,16 +14,19 @@ export interface SensorReading {
   rpm: number
   current_a: number
   is_synthetic: boolean
+  source: 'wokwi_esp32' | 'python_simulator'
 }
 
 export interface ModeResponse {
   message: string
   mode: 'normal' | 'fault'
 }
+
 export interface MlPredictionResponse {
   timestamp: string
   mode: 'normal' | 'fault'
   is_synthetic: boolean
+  source: 'wokwi_esp32' | 'python_simulator'
   sensor_reading: SensorReading
   ml_prediction: {
     prediction: 'normal' | 'anomaly'
